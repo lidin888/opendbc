@@ -30,6 +30,45 @@ class CarControllerParams:
   STEER_LOW_SPEED_V = 0.6      # m/s, 进入静止保护的车速阈值
   STEER_LOW_SPEED_MAX = 40     # raw 扭矩单位(= motor torque), 对应最坏eps~45(留~15余量)
 
+  # ===== 2026-11-27 驾驶员让位"保活"(BYD 品牌内生效, 不动公共层) =====
+  # 背景: 公共层 MADS 的 SteerOverrideYield 会在驾驶员碰盘时把 latActive 置 0, 我们随之撤 Act
+  #   → EPS 回 NotReady/Ready → 松手后重进只有 40% 被接受(宋21 11-27 早 00000014 实测:
+  #   控车中碰盘 161 次, 78% 在 0.5s 内掉横向; 松手→EPS 再次 ACTIVE p50 0.80s, 27% >5s)。
+  #   EPS 一旦进 NotReady 还会被我们随后的扭矩顶成 TempFail(仪表报 LKAS)。
+  # 做法: 若这次 latActive=0 是"驾驶员按压导致的让位", 且 EPS 仍 ACTIVE、车在走、无故障、
+  #   本次让位未超 5s → 不拆会话, 保持 Act=1 + 输出 0。松手后 latActive 回来直接出力,
+  #   不需要新的 Act 上升沿(实测上升沿时 EPS 已是 ACTIVE 的 7/7 全部被接受)。
+  # 不启用条件保持原行为: EPS 不在 ACTIVE(已是死的, 保活无意义) / 停车 / 有故障 / 超时。
+  # 平台无关保护: 前置要求 EPS 自己报 ACTIVE(2), 唐DM(LKAS_State 枚举)与宋系(bit1:bit0 合成)语义一致。
+  LKAS_OVERRIDE_HOLD_V = 0.6       # m/s, 低于此速不保活(停车段仍按原逻辑拆会话)
+  LKAS_OVERRIDE_HOLD_FRAMES = 250  # 5s @50Hz, 超时按原逻辑拆会话
+
+  # ===== 2026-11-27 被拒后重握手(结构照官方 common_fault_avoidance, 常数按 BYD 实测) =====
+  # 官方 lateral.py:174 common_fault_avoidance 的做法: 故障持续 max_above_limit_frames 帧后把
+  # 请求位切掉 max_mismatching_frames 帧再拉起(现代/斯巴鲁/丰田用于转向角/速率超限)。
+  # 区别只在切口长度: 官方原件切 1 帧(20ms)是因为它们的执行器撤了当帧就能恢复;
+  # BYD EPS 是三态握手, 实测 Act=0 间隔 0~0.1s 时重进接受率只有 25%, 0.2~0.4s 时 7/7=100%,
+  # 所以这里对应 max_mismatching_frames 取 10(200ms)。
+  # 触发条件(等价于"故障持续"): Act=1 但 EPS 不进 ACTIVE 且车在走。整个 BYD 生效:
+  # 汉EV 实测握手 32~38ms、0 次被拒 → 永不触发; 唐DM 与宋Plus 同病(16 次上升沿 8 次被拒,
+  # 卡住 p50 17s) → 需要重握手。CP 日志: 下载/20汉EV/.comma、下载/唐DM/.comma (1)/.comma。
+  # 窗口长度 6 拍(120ms): 三台车日志里 err=2 型 TempFail 全部发生在 Act 上升沿后
+  # 0.10~0.15s (C 车 0.10/0.11/0.13s, B 车复发 0.01~0.02s, A 车 0.12~0.15s),
+  # 60ms 只盖住复发、盖不住 100~150ms 那一段, 故取 120ms 覆盖整个脆弱窗。
+  LKAS_AUTH_ZERO_TICKS = 6     # 0x316 周期(20ms)数, Act 拉起后先零扭矩的授权窗口
+  # 判定线必须大于"正常握手的最慢延迟", 否则会把慢但真实的握手拆掉。
+  # 实测上升沿→ACTIVE 最慢: 宋458ms(CP H宋23) / 唐377ms / 汉38ms → 取 600ms。
+  # (原先按 300ms 会误拆宋 3/72、唐 1/8 次正常握手。)
+  LKAS_STUCK_TICKS = 30        # 0x316 周期数, 600ms 不被接受就重握手
+  LKAS_RETRY_OFF_TICKS = 10    # 0x316 周期数, 重握手时 Act=0 + ReqPrepare 的时长
+  # 重试上限(2026-11-27 审核): 不限次会让 40~60s 的长死区以 ~1s 周期无限打 Act 脉冲
+  # (一个 50s 死区≈50 次边沿), 而旧日志 12 次 TempFail 有 9 次发生在 Act 跳变后 0.12~0.15s。
+  # 改成: 前 3 次快重试(600ms 判定 + 200ms 切口), 之后降为 2s 一次慢重试。
+  LKAS_RETRY_FAST_TIMES = 3    # 快重试次数
+  LKAS_RETRY_SLOW_TICKS = 100  # 慢重试判定阈值(2s @50Hz)
+  # 只对"未就绪/就绪但不接受"(0/1) 重试; TempFail(3) 是故障态, 踢 Act 可能干扰故障恢复
+  # 甚至升级成 TorqueFailed, 交给既有故障退避逻辑。
+
   STEER_STEP = 2  #100/2=50hz
   STEER_SOFTSTART_STEP = 6 # 20ms(50Hz) * 300 / 6 = 1000ms. This means the clip ceiling will be increased to 300 in 1000ms
 

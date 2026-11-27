@@ -40,6 +40,16 @@ class CarController(CarControllerBase):
     self.lat_safeoff = 0
     self.driver_backoff_frames = 0
 
+    # 2026-11-27 驾驶员让位"保活"计数(见 values.py LKAS_OVERRIDE_HOLD_* 说明)。
+    # 无开关: 这是默认行为, 回退靠代码版本。
+    self.override_hold_frames = 0
+
+    # 2026-11-27 被拒后重握手(见 values.py LKAS_STUCK_TICKS 说明)。
+    self.lkas_zero_frames = 0   # Act 拉起后先零扭矩的剩余周期
+    self.lkas_stuck_ticks = 0   # Act=1 但 EPS 不在 ACTIVE 的连续周期数
+    self.lkas_retry_off = 0     # 重握手期间保持 Act=0 的剩余周期
+    self.lkas_retry_count = 0   # 本次卡死已重试次数(前 N 次快、之后慢)
+
     # 后装L2 EPS 保护总开关 (2026-08-13 建, 2026-09-04 扩展): 0=关(默认), 1=开。
     # 作用(开关=1 时全部生效, 且仅对后装L2车 PLATFORM_SONG_PLUS_DMI 生效):
     #   ①驾驶员与OP反向施力对抗时, 清空softstart + 0.5s退避锁保持零扭矩;
@@ -149,9 +159,49 @@ class CarController(CarControllerBase):
         self.driver_backoff_frames = 0
         self.apply_torque_last = 0
 
+      # ===== 2026-11-27 被拒后重握手(结构照官方 common_fault_avoidance) =====
+      # Act=1 但 EPS 600ms 不进 ACTIVE(且车在走) → 切 Act=0 + ReqPrepare 保持 200ms 再拉起。
+      # 整个 BYD 生效: 汉EV 握手 32~38ms、0 次被拒, 永不触发; 唐DM 与宋Plus 同病, 需要。
+      # 只对 EPS 状态 0/1(NR/RD) 生效: TempFail(3) 是故障态, 踢 Act 可能干扰恢复甚至升级成
+      # TorqueFailed, 交给既有故障退避逻辑。
+      # 次数上限: 前 LKAS_RETRY_FAST_TIMES 次 600ms 快判, 之后降为 2s 一次慢重试,
+      # 避免长死区(40~60s)无限打 Act 脉冲。
+      # 重试计数复位: EPS 恢复 ACTIVE, 或本次会话结束(让位保活/latActive 掉)。
+      # 只在 ACTIVE 时复位的话, 一次"卡到会话结束"就会把计数留在 3+, 之后再卡死直接从
+      # 慢档(2.2s 一轮)开始, 首轮快重试(0.8s)永远轮不到。
+      if CS.lkas_state == 2 or not CC.latActive:
+        self.lkas_retry_count = 0
+      if (CC.latActive and self.lkas_active
+          and CS.lkas_state in (0, 1) and CS.out.vEgo > CarControllerParams.LKAS_OVERRIDE_HOLD_V):
+        self.lkas_stuck_ticks += 1
+      else:
+        self.lkas_stuck_ticks = 0
+
+      stuck_limit = (CarControllerParams.LKAS_STUCK_TICKS
+                     if self.lkas_retry_count < CarControllerParams.LKAS_RETRY_FAST_TIMES
+                     else CarControllerParams.LKAS_RETRY_SLOW_TICKS)
+
+      if self.lkas_retry_off > 0:
+        self.lkas_retry_off -= 1
+        self.lkas_active = 0
+        self.lkas_req_prepare = 1
+        self.steer_softstart_limit = 0
+      elif self.lkas_stuck_ticks >= stuck_limit:
+        self.lkas_stuck_ticks = 0
+        self.lkas_retry_count += 1
+        self.lkas_retry_off = CarControllerParams.LKAS_RETRY_OFF_TICKS
+        self.lkas_active = 0
+        self.lkas_req_prepare = 1
+        self.steer_softstart_limit = 0
+        acc_debug_write(f"{time.monotonic():.3f} CC LKAS: re-handshake retry #{self.lkas_retry_count} "
+                        f"eps_state={CS.lkas_state} v={CS.out.vEgo:.0f}\n")
+
       if CC.latActive:
         # 起步恢复：重置启停计时器
         self.lat_inactive_frames = 0
+        if self.override_hold_frames:
+          acc_debug_write(f"{time.monotonic():.3f} CC LKAS: override hold released after {self.override_hold_frames}f\n")
+        self.override_hold_frames = 0  # 横向已恢复, 让位保活计数清零
         # 唐DM: 输出扭矩前额外检查 EPS 实时 LKAS_State prepared(1/2) (原行为不变)。
         # 宋Plus: 同样合成 2bit 枚举, 但仅 LateralTorqueDriverBackoff=1 时才查 prepared
         # (2026-09-04 用户: TorqueFailed 只出在后装L2车, 与对拉退避共用开关;
@@ -190,6 +240,13 @@ class CarController(CarControllerBase):
             new_steer_pu = steer_desire
 
           new_steer = int(round(new_steer_pu * CarControllerParams.STEER_MAX))
+
+          # 授权窗口: Act 刚拉起时先零扭矩 LKAS_AUTH_ZERO_TICKS(6 拍=120ms)。
+          # 实测 EPS 接受发生在 17~47ms, 但 err=2 型 TempFail 全出现在上升沿后 0.10~0.15s
+          # (C 车 0.10/0.11/0.13s, B 车复发 0.01~0.02s, A 车 0.12~0.15s), 原第 2 帧就上扭矩盖不住。
+          if self.lkas_zero_frames > 0:
+            self.lkas_zero_frames -= 1
+            new_steer = 0
 
           if self.steer_softstart_limit < CarControllerParams.STEER_MAX:
             self.steer_softstart_limit = self.steer_softstart_limit + CarControllerParams.STEER_SOFTSTART_STEP
@@ -240,6 +297,16 @@ class CarController(CarControllerBase):
 
           apply_torque = apply_driver_steer_torque_limits(new_steer, self.apply_torque_last, CS.out.steeringTorque, CarControllerParams)
 
+          # 2026-11-27: EPS 未就绪(NotReady)时绝不下发扭矩 —— LKAS 报错(TempFail)的主因。
+          # 全库 13 次 TempFail 中 9 次前 300ms 存在"向 NotReady 的 EPS 打扭矩"(4~16 帧),
+          # 而这类帧全库总量只有 0.1~2.1s。11-27 07:14:03 现场: EPS 转 NotReady 时还在发 -6,
+          # 115ms 内升到 -42 → EPS 报 TempFail(0x4B)。
+          # 当帧归零(不是渐降): panda 侧 safety/modes/byd.h 的 dist_to_meas_check 允许范围
+          # 恒含 0(max_rate_down 限制的是越过 0 往反方向走多远, 不是往 0 退多快);
+          # 仅 |out|>243 时会触发 rt_torque 检查, 且 lateral.h 违规后基准清 0, 最多丢 1 帧。
+          if CS.lkas_state == 0:
+            apply_torque = 0
+
         else:
           # 唐DM 原行为 + 宋Plus(开关开): 若 lkas_active=1 但 EPS 已撤 prepared(未就绪/已
           # TemporaryFail)，立即退避清零，避免持续驱动未就绪的 EPS 触发 TorqueFailed 保护。
@@ -251,8 +318,11 @@ class CarController(CarControllerBase):
           # 故障期间禁止重新激活 (2026-09-04 审核修复, 仅后装L2车+开关开时生效): tmp 与
           # prepared 可同时为真(宋Plus SteerWarning=1+state=2), 若不拦, 上方故障清零后
           # 此处立刻置回 1 → 50Hz 乒乓, 发出 Act=1+Output=0 矛盾帧。
-          if CS.lkas_prepared and not (retrofit_protect and
+          if CS.lkas_prepared and self.lkas_retry_off == 0 and not (retrofit_protect and
                                        (CS.out.steerFaultTemporary or CS.out.steerFaultPermanent)):
+            if self.lkas_active == 0:
+              # 新建会话: 先零扭矩若干周期再出力
+              self.lkas_zero_frames = CarControllerParams.LKAS_AUTH_ZERO_TICKS
             self.lkas_active = 1.0
             self.steerRateLimActive = False
             self.steerRateLim = 1.0
@@ -268,13 +338,44 @@ class CarController(CarControllerBase):
             # UI崩溃重启后card重新初始化(lkas_active=0)，若mpc_laks_active仍=1(原车MPC残留)，
             # 会卡死在此分支。正确做法: prepare等待期保持lkas_active=0，让EPS正常握手。
 
+      elif (self.lkas_active and CS.out.steeringPressed
+            and CS.out.vEgo > CarControllerParams.LKAS_OVERRIDE_HOLD_V
+            and CS.lkas_state == 2
+            and not (CS.out.steerFaultTemporary or CS.out.steerFaultPermanent)
+            and self.override_hold_frames < CarControllerParams.LKAS_OVERRIDE_HOLD_FRAMES):
+        # 2026-11-27 驾驶员让位"保活"(整个 BYD 品牌生效, 不动公共层):
+        # 公共层 MADS 让位把 latActive 置 0 后, 官方车型的转向请求位每帧跟随 latActive,
+        # 但 BYD EPS 是三态握手, 撤一次 Act 再拉起来只有 40% 被接受(宋21 11-27 实测),
+        # 且失败后 88% 不会自愈 → 卡 2~20s。这里对"驾驶员按压导致的让位"不拆会话:
+        # 保持 Act=1 + 输出 0, 松手后 latActive 回来直接出力, 不需要新的 Act 上升沿。
+        # 护栏: EPS 必须仍报 ACTIVE、车在走、无故障、本次让位 <5s。
+        if self.override_hold_frames == 0:
+          acc_debug_write(f"{time.monotonic():.3f} CC LKAS: override hold start v={CS.out.vEgo:.0f} "
+                          f"drv={CS.out.steeringTorque:.0f}\n")
+        self.override_hold_frames += 1
+        self.lat_inactive_frames = 0
+        self.lkas_req_prepare = 0
+        self.driver_backoff_frames = 0
+        # 输出按驾驶员扭矩上限平滑回零(不动 lat_safeoff: 会话仍算活着, 不该走渐降退出路径)
+        apply_torque = apply_driver_steer_torque_limits(0, self.apply_torque_last, CS.out.steeringTorque, CarControllerParams)
+
       elif self.lat_safeoff:
         self.driver_backoff_frames = 0  # 退避完成中, 清退避锁
         if self.apply_torque_last == 0:
           self.lat_safeoff = 0
         apply_torque = apply_driver_steer_torque_limits(0, self.apply_torque_last, CS.out.steeringTorque, CarControllerParams)
+        # 2026-11-27: EPS 已 NotReady 时渐降没有意义(EPS 未在执行), 与扭矩分支同款守卫当帧归零。
+        # 老build 111 回放: 原 103 帧"向未就绪 EPS 打扭矩"里有 6 帧来自这条渐降分支。
+        if CS.lkas_state == 0:
+          apply_torque = 0
 
       else:
+        if self.override_hold_frames:
+          acc_debug_write(f"{time.monotonic():.3f} CC LKAS: override hold end {self.override_hold_frames}f "
+                          f"eps_state={CS.lkas_state} v={CS.out.vEgo:.0f} "
+                          f"pressed={int(CS.out.steeringPressed)} tmp={int(CS.out.steerFaultTemporary)}\n")
+        self.override_hold_frames = 0
+        self.lkas_zero_frames = 0
         self.driver_backoff_frames = 0  # 横向未激活(停车/握手), 清退避锁
         self.lkas_req_prepare = 0
         self.steerRateLimActive = False

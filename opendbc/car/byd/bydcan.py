@@ -52,7 +52,11 @@ def create_steering_control(packer, CP, cam_msg: dict, req_torque, req_prepare, 
       {
         "LKAS_Output": req_torque,
         "LKAS_Active": 1,
-        "LKAS_State": 4 if (mpc_state == 2) else 2,
+        # 2026-11-27: 原值 4 越界(DBC: LKAS_State 36|4@1+ [0|3], 4~15 未定义)。
+        # 商业解密版与混淆版在"相机 MPC_State==2 取消中"这同一场景都发 1, 对齐之。
+        # 当前日志里该分支从未执行(相机 MPC_State=2 的 1154 帧全部落在我们 Act=0 时),
+        # 属消除未定义报文值的预防性修正。
+        "LKAS_State": 1 if (mpc_state == 2) else 2,
         "LeftLaneState": 3 if hud_control.leftLaneDepart else int(hud_control.leftLaneVisible) + 1,
         "RightLaneState": 3 if hud_control.rightLaneDepart else int(hud_control.rightLaneVisible) + 1,
       }
