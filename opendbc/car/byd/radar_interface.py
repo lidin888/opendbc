@@ -439,6 +439,8 @@ SONG_PLUS_YVREL_PER_COUNT = 0.028  # m/s per count (2026-11-06 标定; 旧 0.25 
 # (常量已删, 仅存档) yvRel 饱和 = ±3.0 m/s (两侧档位实测), 直接写在解码式里。
 
 
+# 2026-12-03: 以下两个拟合函数当前无调用者，仅保留作实验参考。
+# 车端 aLeadK 仍由 radard 的 vLead KF 计算；不要声称它们已经接入控制链。
 def _song_plus_fit_win(hist, now, win):
   """同目标距离序列窗口二次最小二乘 → (vRel@窗末, aRel)。
 
@@ -842,9 +844,8 @@ class RadarInterface(RadarInterfaceBase):
         # 非直解车型(宋Plus 23款)用单报文 RADAR_MRR(0x374), 原车发 bus2(MPC) (2026-08-18 H宋23日志实测: src=2 直收),
         # panda fwd_hook 转发到 bus0(ESC)。radar_interface 走 bus=MPC(2) 读 src=2。
         self.is_mrr_direct = CP.carFingerprint in MRR_DIRECT_DECODE_CAR
-        # 0x380 直解路径自带点级 aLead (同目标距离窗口拟合, 见 SONG_PLUS_ALEAD_* / _update_song_plus),
-        # 置 True → 基类 update_carrot 不再用 MyTrack 的 ΔvLead/Δt 覆盖它。
-        self.provides_alead = CP.carFingerprint in SONG_PLUS_380_DECODE_CAR
+        # 2026-12-03: 0x380 的点级 aLead 拟合没有接入 RadarPoint，radard 仍由
+        # vLead KF 估 aLeadK。此处不再设置无消费方的 provides_alead。
         self.tang_track_msgs = [f"ObjectData_{i}" for i in range(10)]
         if self.is_mrr_direct:
             messages = [(m, float('nan')) for m in self.tang_track_msgs]
@@ -873,9 +874,10 @@ class RadarInterface(RadarInterfaceBase):
         # 宋Plus 0x380 博世 MRRevo14: 距离历史 (用于两点差分 vRel; 含 yRel 供弯道抑制)
         self._song_plus_hist: Dict[int, deque] = {}  # track_id -> deque[(monotonic, dRel, yRel)]
         self._song_plus_last_t: Dict[int, float] = {}  # track_id -> 上次低通更新时间
-        # b6 精细接近率缓存 (2026-09-20): slot g -> (b6, monotonic, 质量位) 最近一次 real 速度帧
-        #   质量位 = 0x3C8+g.b7 bit0 (10-03: bit0=1 时 b6 误差翻倍 → 使用端退差分)
+        # 旧 slot 速度缓存：仅保留写入/清理用于诊断，控制链不再读取。
+        # 2026-12-03: 控制链只用同帧 g0/slot0；g1~g3 不按 slot 绑定。
         self._song_plus_b6_cache: Dict[int, tuple] = {}
+        self._song_plus_slot_native: Dict[int, int] = {}
         # 【10-03】粗接近率 b2 缓存已删除 (b2 证伪: per-slot tracker 状态量, 换目标串位)
         # 目标关联: 帧间最近邻 (借鉴 Ford MRR cluster_points)。
         # 宋Plus 的 slot/tid 是排序容器非目标身份, 用上一帧 track 中心匹配本帧点。
@@ -1327,7 +1329,7 @@ class RadarInterface(RadarInterfaceBase):
             pt.yRel = yrel_val
             pt.vRel = vrel_val
             pass  # vLead: 现代 RadarPoint 无此字段 (dRel/yRel/vRel/trackId only)
-            pass  # aRel: 现代 RadarPoint 无此字段 (dRel/yRel/vRel/trackId only)
+            pass  # aRel: 当前不发布
             pass  # yvRel: 现代 RadarPoint 无此字段 (dRel/yRel/vRel/trackId only)
             pass  # measured: 现代 RadarPoint 无此字段 (dRel/yRel/vRel/trackId only)
 
@@ -1361,7 +1363,7 @@ class RadarInterface(RadarInterfaceBase):
     #  目标关联: 帧间最近邻 (借鉴 Ford MRR cluster_points), 按 (dRel,yRel) 匹配上一帧
     #    track 中心 → 绿框跟随目标; 匹配不上=新目标分配新 trackId
     #  有效标志: sub3 b5 状态码 (128=新/过渡, 129=稳定跟踪, 130=即将消失, 131+排除)
-    #  速度: 距离差分 (0x380 无双向 vRel 广播; 差分法唯一双向来源)
+    #  速度: 0x3C8+g 的 11 位多普勒为主，距离差分为兜底；早期“无 vRel 广播”的表述已过时
     #  比 0x0109(0.51m/bit 单目标) 精度高 8 倍 + 多目标
     # -----------------------------------------------------------------
     def _update_song_plus(self, can_strings):
@@ -1390,6 +1392,13 @@ class RadarInterface(RadarInterfaceBase):
         self._pts_cache.clear()
         # 阶段1: 按地址收集帧 (base + sub3)
         frame_map = {}  # addr -> dat
+        # 2026-12-03: g0/slot0 同帧绑定。速度帧 0x3C8 与目标帧 0x380/0x383
+        # 在同一 CAN 消息内发布；只在同帧同时存在时绑定，不再使用 3s slot 缓存。
+        _g0_same_v = None
+        _g0_same_bit0 = False
+        _g0_same_nid = None
+        _g0_same_sat_neg = False
+        _g0_same_sat_pos = False
         for r in records:
             a, d = r[0], r[1]
             if 0x380 <= a <= 0x3FF and len(d) >= 8:
@@ -1440,7 +1449,17 @@ class RadarInterface(RadarInterfaceBase):
                         #   与 sub3.b4.bit7 同结论。b7 的正确用法就是现在这个: 只用来退 b6 差分。
                         # 【2026-11-06】存解码后的 11 位速度 (取代原始 b6, 见常量区说明)
                         _v11 = SONG_PLUS_VREL_V11_SCALE * (int(d[2]) | ((int(d[3]) & 0x07) << 8)) - SONG_PLUS_VREL_V11_ZERO
-                        self._song_plus_b6_cache[a - 0x3C8] = (_v11, now, bool(d[7] & 1))
+                        # 2026-12-03: 只解同帧 g0；g1~g3 不按 slot 绑定。
+                        if a == 0x3C8:
+                            _g0_code = int(d[2]) | ((int(d[3]) & 0x07) << 8)
+                            _g0_same_v = SONG_PLUS_VREL_V11_SCALE * _g0_code - SONG_PLUS_VREL_V11_ZERO
+                            _g0_same_bit0 = bool(d[7] & 1)
+                            _g0_same_sat_neg = _g0_code == 0
+                            _g0_same_sat_pos = _g0_code == 2047
+                        _g = a - 0x3C8
+                        # 速度帧本身不带 native_id；记录该槽最近一次已知身份，供读取侧校验。
+                        _slot_nid = self._song_plus_slot_native.get(_g, -1)
+                        self._song_plus_b6_cache[_g] = (_v11, now, bool(d[7] & 1), _slot_nid)
                 # sub2 帧 (0x382+4g) 的 b2 粗接近率: **10-03 已证伪, 缓存不再写入**
                 # (b2 = 雷达 per-slot tracker 状态量, 换目标后串位; 见 SONG_PLUS_VREL_B2_* 注释区)。
 
@@ -1569,6 +1588,14 @@ class RadarInterface(RadarInterfaceBase):
             if s3f is not None and len(s3f) >= 8:
                 _native_id = int(s3f[7]) & 0x3F
                 _q4 = int(s3f[4])
+                _prev_slot_nid = self._song_plus_slot_native.get(slot)
+                if slot == 0:
+                    # g0 只与本帧 slot0 的 native_id 绑定。
+                    _g0_same_nid = _native_id
+                if _prev_slot_nid is not None and _prev_slot_nid != _native_id:
+                    # 同槽换目标: 清理旧诊断缓存，避免后续误用。
+                    self._song_plus_b6_cache.pop(slot, None)
+                self._song_plus_slot_native[slot] = _native_id
             points.append((dist, yrel, state, slot, dist_raw, yv_rel, _native_id, _q4))
 
         # 阶段3: 帧间最近邻关联 (借鉴 Ford MRR cluster_points)
@@ -1579,11 +1606,9 @@ class RadarInterface(RadarInterfaceBase):
         # 匹配上 → 继承 trackId (绿框跟随); 匹配不上 → 新目标, 分配新 trackId。
         # 2026-08-15 借鉴官方 radard Track 平滑: track 中心存 (dRel, yRel, vRel, t),
         # 匹配时用 vRel 预测当前位置 (pred = last + vRel*dt), 目标接近/远离时匹配更准。
-        # 2026-08-20 FIX1-v2: track 状态扩展存来源 slot。宋Plus 0x380 的 slot 是稳定传输槽
-        # (tid 会随距离排序重排 14→13→...→7, 但同一物理目标持续占同一 slot), 关联时
-        # 同 slot 且距离近优先匹配 → 减少"前车快速接近时 tid 重排导致目标分裂成两个 track"
-        # 引发的绿框/前车速度跳变。回放实测(全19段): 零误合并(track内跳变0, 与BASE同),
-        # s1track 283→262(-7.4%), 切换 496→479(-3.4%); seg4 分裂改善显著(25→19, 切换32→28)。
+        # 2026-08-20 FIX1-v2: track 状态扩展存来源 slot。slot 是**按距离排序的传输容器**，
+        # 不是稳定身份；同一物理目标接近时 slot 会变。关联时同 slot 只作弱先验（0.3 折扣），
+        # 身份仍以 native_id + 距离/横向连续性为准，不能把 slot 当目标 ID。
         prev_tracks = self._song_plus_tracks  # {track_id: (dRel, yRel, vRel, t, slot, yvRel)} 上次状态 (2026-11-06 加 yvRel)
         new_tracks = {}  # track_id -> (dRel, yRel, vRel, t, slot, yvRel) 本帧更新后
         assigned = set()
@@ -1680,7 +1705,8 @@ class RadarInterface(RadarInterfaceBase):
             # 雷达 14.5Hz 轮询分片传输: 同目标每 ~0.07s 匹配一次, 但批间隔仅 ~0.01s。
             # 故 hist 保留窗口必须 > 差分窗 (否则 0.5s 窗刚够就被 popleft 挤出,
             # 实测 hist 最大跨度 0.47s 永远达不到差分窗 → vRel 恒 0)。
-            # 实际保留 2.0s (见下方 popleft): 覆盖 1.5s 长窗差分 + 1.6s aLead 拟合窗。
+            # 实际保留 2.0s (见下方 popleft): 覆盖 1.5s 长窗差分。
+            # aLead 拟合当前未接入，不再为 1.6s 拟合窗保留额外历史。
             hist = self._song_plus_hist.setdefault(track_id, deque(maxlen=32))
             # 距离突变保护: 相邻匹配距离跳变 >3m = 目标切换/噪声, 不能算差分
             # (与聚类阈值一致; 过大会把切换目标混入差分 → 假速度)
@@ -1829,52 +1855,28 @@ class RadarInterface(RadarInterfaceBase):
                 if _dt_l >= 1.0:
                     _v_lwin = (dist - _d_old) / _dt_l
             _v_dop = None   # 本帧可用的 11 位多普勒直测值 (None = 无覆盖/不可用), 供发布段一致性放行
-            if dist_raw < SONG_PLUS_VREL_B6_MAX_DREL and not _slot_changed:
-                _c6 = self._song_plus_b6_cache.get(slot)
-                if _c6 is not None and now - _c6[1] <= SONG_PLUS_VREL_B6_FRESH_S:
-                    # 【2026-11-06】缓存存的是 11 位解码后的 m/s (见常量区), 直接用
-                    v_b6 = float(_c6[0])
-                    # 【2026-11-13 读侧反转】旧式 `not _c6[2] or v_b6 < -3` 把 b7.bit0=1
-                    #   的帧判为可疑 → 而写侧 `_b6r<249` 只收 bit=1 的帧 → 缓存里 90% 的值
-                    #   只能靠"v_b6<-3 强接近"这一条出路 (删门 A/B 只动 0.1 m/s 的根因)。
-                    #   实测 (11 位速度): bit=1 侧 |err| 0.65 < bit=0 侧 0.84, bit=1 更准 →
-                    #   读侧应信任 bit=1。改为 `if _c6[2] or ...`: bit=1 帧恒用, bit=0 帧
-                    #   仅强接近时用。写侧 _b6r<249 门一并删除 (见上方缓存写入)。
-                    if _c6[2] or v_b6 < SONG_PLUS_VREL_B6_BIAS_V:
-                        if v_b6 < SONG_PLUS_VREL_B6_BIAS_V:
-                            v_b6 -= SONG_PLUS_VREL_B6_BIAS
-                        v_b6 = max(min(v_b6, 30.0), -30.0)
-                        _v_dop = v_b6
-                        # 【P1 2026-10-03】互补融合 (取代"b6 直接替换差分")。
-                        # 差分无结论时保持原行为(替换), 融合权重见 SONG_PLUS_VREL_B6_FUSE_BETA 注释。
-                        if _v_diff_ok:
-                            # 【P1b】β 按目标成熟度自适应 (sub2.b7 轨迹计数器, 见常量注释)
-                            _b7f = -1
-                            _s2f = frame_map.get(0x380 + 4 * slot + 2)
-                            if _s2f is not None and len(_s2f) >= 8:
-                                _b7f = _s2f[7]
-                            _beta = (SONG_PLUS_VREL_B6_FUSE_BETA_NEW
-                                     if 0 <= _b7f < SONG_PLUS_VREL_B6_FUSE_B7_MAX
-                                     else SONG_PLUS_VREL_B6_FUSE_BETA)
-                            # 【2026-11-05 失配保护】b6 与差分严重失配 (填充残留/换目标串位)
-                            #   → 丢弃 b6 保差分。合法失配 (两路各自误差之和) 实测 <2.5 m/s,
-                            #   毒化样例 +5.2 m/s, 4.0 阈值留足余量。
-                            # 【2026-11-16 饱和豁免】code=0 ⇒ v=-11.86 是量程下限饱和,
-                            #   与滞后的差分必然大失配 (差分会落在失配门外被丢弃)。
-                            #   饱和 + 差分也在接近 → 取更接近者 (饱和帧真实可到 -15+)。
-                            _v_sat = abs(v_b6 + SONG_PLUS_VREL_V11_ZERO) < 0.01
-                            if _v_sat and vrel < -5.0:
-                                vrel = min(vrel, v_b6)
-                            elif abs(v_b6 - vrel) <= SONG_PLUS_VREL_FUSE_MISMATCH:   # 2026-11-06 收窄: 新字段 MAE 0.598 (原 b6 1.832)
-                                vrel = max(min(vrel + _beta * (v_b6 - vrel), 30.0), -30.0)
-                        else:
-                            # 【2026-11-05 弯道长窗兜底】与 b6 交叉验证 (见上方 _v_lwin 注释):
-                            #   失配 >3 → 弃 b6 用长窗差分; 一致 → 用 b6 (更新鲜)。
-                            if _v_lwin is None or abs(v_b6 - _v_lwin) <= SONG_PLUS_VREL_FUSE_MISMATCH:   # 2026-11-06 收窄, 同上
-                                vrel = v_b6
-                            else:
-                                vrel = max(min(_v_lwin, 30.0), -30.0)
-                            _b6_used = True
+            _direct_low_used = False   # 2026-12-03: 低速/近距直接采用 bit0=0 多普勒
+            if (dist_raw < SONG_PLUS_VREL_B6_MAX_DREL and not _slot_changed
+                    and _g0_same_v is not None and native_id >= 0 and _g0_same_nid == native_id):
+                # 2026-12-03: g0/slot0 同帧绑定，g1~g3 禁用。
+                #   同帧验证：g0↔slot0 98.2% 一致，median|err|=0.34, P90=1.08。
+                #   不再用 3s slot 缓存，也不再假设 g1~g3 对应 slot1~3。
+                v_b6 = float(_g0_same_v)
+                if v_b6 < SONG_PLUS_VREL_B6_BIAS_V:
+                    v_b6 -= SONG_PLUS_VREL_B6_BIAS
+                v_b6 = max(min(v_b6, 30.0), -30.0)
+                _v_dop = v_b6
+                if _g0_same_sat_neg:
+                    # 负饱和: 差分更负时取差分，否则取饱和下限。
+                    vrel = min(vrel, v_b6) if _v_diff_ok else v_b6
+                elif _g0_same_sat_pos and _v_diff_ok:
+                    # 正饱和: 用差分兜底，避免把截断值当真实远离速度。
+                    pass
+                else:
+                    vrel = v_b6
+                _b6_used = True
+                _direct_low_used = True
+                # bit0 仅作为质量提示；同帧绑定已验证，不再按 bit0 一刀切。
                 # b6 不可用 (无缓存/过期/坏帧且非强接近/本帧换槽) 或 >50m → 保留上方差分结果。
                 # 【10-03】原此处 b2 粗接近率兜底已删除 (证伪: tracker 状态量, 换目标串位,
                 #   08:01 事件 b2=23~35 ↔ 真值 v/d -0.19 → 假接近 -14~-19 → 幽灵慢车急刹)。
@@ -1927,6 +1929,9 @@ class RadarInterface(RadarInterfaceBase):
                 tau *= SONG_PLUS_TAU_DF.get((_s2f_q[2] >> 3) & 3, 1.0)
             if _young:
                 tau = min(tau, SONG_PLUS_VREL_YOUNG_TAU)   # 揭示期双向快跟 (见常量注释)
+            # 2026-12-03: 直测多普勒噪声低于差分, 低速/近距不再套 0.5s 差分区低通。
+            if _direct_low_used:
+                tau = min(tau, 0.2)
             if vrel > v_filter.x:
                 tau *= SONG_PLUS_VREL_RISE_GAIN
             vrel = v_filter.update(vrel, max(min(now - self._song_plus_last_t.get(track_id, now), 0.2), 0.01), tau)
@@ -2002,24 +2007,7 @@ class RadarInterface(RadarInterfaceBase):
             pt.yRel = yrel
             pt.vRel = vrel
             pass  # vLead: 现代 RadarPoint 无此字段 (dRel/yRel/vRel/trackId only)
-            # aRel = 雷达原生不发加速度 (2026-10-22 博世 DBC 对照 + 12 种方法确认:
-            #   本车 0x380 配置只发 LongDist/LongSpeed/LatDist/MovingState/ProbExist,
-            #   不发 LongAccel/dZ/Length/Sigma —— 特斯拉同款雷达发, BYD 配置裁掉了)。
-            #   博世 DBC: LongAccel: 40|10 (0.03125,-16) 存在于协议, 但我们 20 个位偏移
-            #   × 3 种参照 (a_ego/a_ground/静止目标) 全部 |r|<0.03, 确认不在此 CAN。
-            # 改用 _song_plus_fit_alead 的窗口二次拟合 (见下方) 输出的 aRel。
-            # 【2026-10-22 精度量化】蒙特卡洛 500 次/点, 1.6s 窗 24 点 70ms 采样:
-            #   距离噪声 0cm → 偏差 0.00 std 0.00 (精确)
-            #             5cm → 偏差 ≤0.23 std 0.11~0.35  (可用)
-            #            10cm → 偏差 0.05~0.45 std 0.39~0.72 (边缘)
-            #            15cm+ → std 0.94+ (噪声大)
-            #   实测距离抖动 0.125m(质量场好) / 0.312m(差) → 实际 aRel std ≈ 0.5 / 1.2 m/s²
-            #   已知偏差: 二次拟合+噪声有凸性正偏差, 噪声越大越偏正 (10cm→+0.4, 20cm→+1.0)。
-            # 与 ARS510 对照: 其原生 aRel 是 "first-order filter 0.9-1.5s" 的平滑值,
-            #   DC 增益仅 0.035-0.08 (本身就是有滞后的滤波量) → 我们 1.6s 窗拟合时间尺度同阶。
-            # radard 侧: Kalman Q 对 aRel 精度不敏感, 主要用 vRel/aLead;
-            #   pt.aRel 非 NaN 才算有效 (capnp 语义), 从"恒 NaN"变"有值"是本次的实际收益。
-            pass  # aRel: 现代 RadarPoint 无此字段 (dRel/yRel/vRel/trackId only)
+            # aRel: 不发布。融合层未改动，aLeadK 仍由 radard 的 vLead KF 计算。
             # yvRel = 真实横向速度 (10-03 新解: sub1.b6 横移档位, 零点 125, 0.25m/s/count,
             # 饱和 ±3)。此前恒写 1.0 作"本车有横向能力"哨兵; 改真实值后:
             #   · Track.yRel_future = yRel + yvRel*RadarLatFactor 成为真实横向预测
@@ -2031,18 +2019,8 @@ class RadarInterface(RadarInterfaceBase):
             #     比较传播, 使该目标的 cut-in 判定静默失效)。
             pass  # yvRel: 现代 RadarPoint 无此字段 (dRel/yRel/vRel/trackId only)
             pass  # measured: 现代 RadarPoint 无此字段 (dRel/yRel/vRel/trackId only)
-            # ---- aLead: 同目标距离序列窗口二次拟合 (2026-09-24, 见 SONG_PLUS_ALEAD_* 注释) ----
-            # 这是全仓 aLeadK 在本车的实际来源: pt.aLead → radard Track.aLead/aLeadK
-            # → long_mpc.process_lead 的前车外推。provides_alead=True 保证基类不覆盖它。
-            # 取不到(新目标/断链/横向漂移/残差超门) = 0.0: 语义与旧版一致, radard C3(视觉加速度)
-            # 在 |aLeadK|≈0 且 |jLead|≈0 时自动接管兜底。
-            _alead_fit = _song_plus_fit_alead(hist, now)
-            if _alead_fit is None:
-                pass  # aLead: 现代 RadarPoint 无此字段 (dRel/yRel/vRel/trackId only)
-                pass  # aRel: 现代 RadarPoint 无此字段 (dRel/yRel/vRel/trackId only)
-            else:
-                pass  # aRel: 现代 RadarPoint 无此字段 (dRel/yRel/vRel/trackId only)
-                pass  # aLead: 现代 RadarPoint 无此字段 (dRel/yRel/vRel/trackId only)
+            # 2026-12-03: 原 _song_plus_fit_alead 结果在这里被丢弃；已删除死计算。
+            # 若要接入，必须写 aRel（或正式字段），并在 radard/MPC 侧补 aEgo 与限幅。
 
         # 保留本帧未轮询到的旧 track (目标只是隔几帧出现, 不是消失)
         # 过期判定: now - 上次匹配时间 > SONG_PLUS_TRACK_TIMEOUT → 目标真正消失,
@@ -2060,6 +2038,7 @@ class RadarInterface(RadarInterfaceBase):
                 # 【2026-11-05】原生航迹 ID 变化 = 槽内换目标 (丰田 NEW_TRACK 语义):
                 #   旧 track 不能保留 (否则旧位置/旧 vRel 以衰减值继续发布 2s → 幽灵前车),
                 #   立即从 pts 与全部速度状态中移除。
+                _old_slot = pos[4] if len(pos) > 4 else -1
                 self.pts.pop(tid, None)
                 self._song_plus_hist.pop(tid, None)
                 self._song_plus_last_t.pop(tid, None)
@@ -2072,6 +2051,9 @@ class RadarInterface(RadarInterfaceBase):
                 self._song_plus_birth.pop(tid, None)
                 self._song_plus_birth_cnt.pop(tid, None)   # 2026-11-10 出生确认计数同步
                 self._song_plus_expiring.pop(tid, None)
+                if _old_slot >= 0:
+                    self._song_plus_b6_cache.pop(_old_slot, None)
+                    self._song_plus_slot_native.pop(_old_slot, None)
                 continue
             if tid not in new_tracks:
                 # 130 目标已宣告消失 → 只留 SONG_PLUS_EXPIRING_HOLD 后立即删点
@@ -2167,16 +2149,9 @@ class RadarInterface(RadarInterfaceBase):
                         self._song_plus_vrel_out[tid] = vrel_decay  # 限变锚点跟随衰减, 防重逢首帧从旧值放行
                         self._song_plus_vrel_out_t[tid] = _log_t    # 2026-11-09 斜率时间锚同步 (日志时基)
                         # _song_plus_dout 锚保留旧 d (dRel 不衰减, 保留值原样发布, 包络口径一致)
-                        # vLead/aLead: 现代 RadarPoint 只有 dRel/yRel/vRel/trackId,
-                        # 这两个字段不存在 (2026-11-01 审核, 写入即 AttributeError 崩 card)。
-                        # vLead 可由 vRel+vEgo 在消费端推出; aLead 已在 radard 侧由差分计算。
-                        # aRel 不在此置 NaN (2026-10-22 审计曾加, 后回退):
-                        #   aLead 是**渐进衰减** (1s 归零), 若 aRel 立即置 NaN 会造成
-                        #   "aLead 说有值、aRel 说无值"的语义不一致, 而且让 aRel 有效率
-                        #   从 51% 骤降到 9.7% (每目标轮询间隔内都被标记为无效)。
-                        #   aRel 的失效语义由 _alead_fit is None 时写 NaN 表达
-                        #   (拟合失败 = 真的无可靠加速度), 与 aLead 的衰减语义分离是合理的:
-                        #   aLead=渐进置信度, aRel=有效/无效标志。
+                        # vLead/aLead/aRel: 本路径只发布 dRel/yRel/vRel/trackId。
+                        # vLead 可在消费端由 vRel+vEgo 推出；aLead 由 radard 的
+                        # vLead KF 计算；aRel 当前不发布。
         # 数量上限: 防止异常时 track 无限累积 (MAX_OBJECTS=10)
         if len(new_tracks) > MAX_OBJECTS:
             # 保留最近匹配到的 (new_tracks 迭代顺序: 先本帧匹配/新建, 后保留旧)
@@ -2187,6 +2162,8 @@ class RadarInterface(RadarInterfaceBase):
             # 应为 key 集合相减: 只删被挤出 MAX_OBJECTS 的 track。
             all_keys = set(new_tracks)
             dropped = all_keys - {k for k, _ in kept}
+            dropped_slots = {new_tracks[k][4] for k in dropped
+                             if len(new_tracks[k]) > 4 and new_tracks[k][4] >= 0}
             new_tracks = dict(kept)
             # 被截断丢弃的 track 同步从 pts/聚类中心剔除, 否则本帧仍输出绿框且 id 重分配闪烁
             for k in dropped:
@@ -2202,6 +2179,9 @@ class RadarInterface(RadarInterfaceBase):
                 self._song_plus_birth.pop(k, None)       # 揭示期判龄缓存, 同步清理
                 self._song_plus_birth_cnt.pop(k, None)   # 2026-11-10 出生确认计数同步
                 self._song_plus_expiring.pop(k, None)    # 130 收尾标记, 同步清理
+            for _slot in dropped_slots:
+                self._song_plus_b6_cache.pop(_slot, None)
+                self._song_plus_slot_native.pop(_slot, None)
 
         # 更新帧间聚类中心 (供下一帧关联)
         self._song_plus_tracks = new_tracks
@@ -2225,10 +2205,18 @@ class RadarInterface(RadarInterfaceBase):
                     # 【2026-10-22 审计修复 M3】原生航迹 ID 缓存同步清理。
                     #   MAX_OBJECTS 截断路径已加, 但 stale 清理路径漏了 → 长时间行驶
                     #   trackId 自增致 _song_plus_native_id 无界增长 (内存泄漏)。
+                    _old_nid = self._song_plus_native_id.get(k, -1)
                     self._song_plus_native_id.pop(k, None)
                     self._song_plus_birth.pop(k, None)   # 揭示期判龄缓存, 同步清理 (M3 同款)
                     self._song_plus_birth_cnt.pop(k, None)   # 2026-11-10 出生确认计数同步
                     self._song_plus_expiring.pop(k, None)  # 130 收尾标记, 同步清理
+                    if _old_nid >= 0:
+                        for _g, _sample in list(self._song_plus_b6_cache.items()):
+                            if len(_sample) >= 4 and int(_sample[3]) == _old_nid:
+                                self._song_plus_b6_cache.pop(_g, None)
+                        for _slot, _nid in list(self._song_plus_slot_native.items()):
+                            if int(_nid) == _old_nid:
+                                self._song_plus_slot_native.pop(_slot, None)
 
         self.pts.update(self._pts_cache)
 
@@ -2392,7 +2380,7 @@ class RadarInterface(RadarInterfaceBase):
             pt.yRel = yrel
             pt.vRel = vrel
             pass  # vLead: 现代 RadarPoint 无此字段 (dRel/yRel/vRel/trackId only)
-            pass  # aRel: 现代 RadarPoint 无此字段 (dRel/yRel/vRel/trackId only)
+            pass  # aRel: 当前不发布
             pass  # yvRel: 现代 RadarPoint 无此字段 (dRel/yRel/vRel/trackId only)
             pass  # measured: 现代 RadarPoint 无此字段 (dRel/yRel/vRel/trackId only)
         return True
