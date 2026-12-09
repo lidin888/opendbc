@@ -318,8 +318,13 @@ class CarController(CarControllerBase):
           # 故障期间禁止重新激活 (2026-09-04 审核修复, 仅后装L2车+开关开时生效): tmp 与
           # prepared 可同时为真(宋Plus SteerWarning=1+state=2), 若不拦, 上方故障清零后
           # 此处立刻置回 1 → 50Hz 乒乓, 发出 Act=1+Output=0 矛盾帧。
-          if CS.lkas_prepared and self.lkas_retry_off == 0 and not (retrofit_protect and
-                                       (CS.out.steerFaultTemporary or CS.out.steerFaultPermanent)):
+          # 注意: 这里不能加"EPS 必须已掉出 ACTIVE 才能重拉"的门。回放实证: card 冷启动
+          # (lkas_active=0) 而 EPS 仍在 ACTIVE 时(实车会话是段开始前建立的, 或 card/UI 重启),
+          # 该门会让会话永远拉不起来 → 横向永久丢失。撤销后 EPS 未响应就重拉的风险改由
+          # 拆会话时的 200ms 切口承担(见 else 分支注释)。
+          if (CS.lkas_prepared and self.lkas_retry_off == 0
+              and not (retrofit_protect and
+                       (CS.out.steerFaultTemporary or CS.out.steerFaultPermanent))):
             if self.lkas_active == 0:
               # 新建会话: 先零扭矩若干周期再出力
               self.lkas_zero_frames = CarControllerParams.LKAS_AUTH_ZERO_TICKS
@@ -338,7 +343,11 @@ class CarController(CarControllerBase):
             # UI崩溃重启后card重新初始化(lkas_active=0)，若mpc_laks_active仍=1(原车MPC残留)，
             # 会卡死在此分支。正确做法: prepare等待期保持lkas_active=0，让EPS正常握手。
 
-      elif (self.lkas_active and CS.out.steeringPressed
+      # 2026-12-09 门控: 下面这个 `or override_hold_frames > 0` 只对后装L2车+开关开生效。
+      # 松手瞬间 latActive 还没恢复 → 掉进 else 拆会话 → 20ms 内 Act 1→0→1 乒乓 →
+      # EPS 永久 TorqueFailed(宋21 后装L2 08:15:29 实证)。高配原厂车无此问题, 保持原行为。
+      elif (self.lkas_active
+            and (CS.out.steeringPressed or (retrofit_protect and self.override_hold_frames > 0))
             and CS.out.vEgo > CarControllerParams.LKAS_OVERRIDE_HOLD_V
             and CS.lkas_state == 2
             and not (CS.out.steerFaultTemporary or CS.out.steerFaultPermanent)
@@ -377,7 +386,10 @@ class CarController(CarControllerBase):
         self.override_hold_frames = 0
         self.lkas_zero_frames = 0
         self.driver_backoff_frames = 0  # 横向未激活(停车/握手), 清退避锁
-        self.lkas_req_prepare = 0
+        # 2026-12-09: 切口期间保持 ReqPrepare=1(仅后装L2车+开关开), 否则会发出
+        # Act=0 + ReqPrepare=0 的矛盾帧。开关关闭/高配原厂车保持原行为(无条件清 0)。
+        if not (retrofit_protect and self.lkas_retry_off > 0):
+          self.lkas_req_prepare = 0
         self.steerRateLimActive = False
         self.steerRateLim = 1.0
         # 启停场景（CC.latActive因standstill短暂为False）：保留lkas_active和
@@ -406,6 +418,20 @@ class CarController(CarControllerBase):
           self.lkas_active = 0
           self.steer_softstart_limit = 0
           self.lat_inactive_frames = 0
+          # 2026-12-09: 拆会话必须留切口(与重握手同一条路径), 不能下一帧就重拉。
+          # 实证(宋21 后装L2 08:15:29): 撤销只持续 1 帧(20ms) 就重拉 Act=1, 而 EPS 在撤销后
+          # 10ms 仍 ACTIVE 且电机扭矩还有 85 → 收到"仍激活但命令扭矩 85→0"的矛盾帧,
+          # 8ms 后 tmp+perm 同帧置位永久 TorqueFailed(需重启车)。同日 08:09:17 那次撤销 2 帧,
+          # EPS 恰好已自己掉出 ACTIVE 且扭矩归零, 重拉安全 —— 也就是"EPS 是否已响应撤销"
+          # 不由我们控制, 只能靠切口等够, 不能假设 20ms 内一定撤销干净。
+          # 切口长度取 LKAS_RETRY_OFF_TICKS(200ms): 实测 Act=0 间隔 0~0.1s 时重进接受率
+          # 只有 25%, 0.2~0.4s 时 7/7=100%。
+          # 门控: 仅后装L2车 + LateralTorqueDriverBackoff=1 生效 —— 短促 Act 乒乓致死
+          #       只出在后装L2车(低配EPS固件), 高配原厂车无此问题, 保持原行为
+          #       (2026-12-09 用户明确要求)。
+          if retrofit_protect:
+            self.lkas_retry_off = CarControllerParams.LKAS_RETRY_OFF_TICKS
+            self.lkas_req_prepare = 1
         # 注意: 此处不强制同步mpc_laks_active。
         # 原因: else分支覆盖"latActive=False且非safeoff"场景(行驶中横向未激活/低速过渡/握手失败)。
         # 若强制lkas_active=1，OP未控车却发CruiseActivated=1，EPS检测双源冲突→高频steerFaultTemporary
